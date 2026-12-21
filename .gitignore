@@ -1,0 +1,22 @@
+backend/google-service-account.json
+*service-account*.json
+jalaramjupdi-*.json
+
+# Virtualenvs and dependencies
+backend/.venv/
+frontend/node_modules/
+__pycache__/
+
+# Runtime logs
+logs/
+
+# ML model weights (fetched by backend/download_models.py)
+backend/models/
+
+# Local app data and build artifacts
+/Receipt.xlsx
+*.exe
+*.lnk
+/1.jpg
+/image.jpeg
+/icon.jpeg
