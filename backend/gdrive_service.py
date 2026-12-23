@@ -24,7 +24,12 @@ from typing import List, Literal, Optional, Tuple
 
 from cryptography.fernet import Fernet
 
-from excel_service import HEADERS, normalize_display_date, write_receipts_to_excel
+from excel_service import (
+    HEADERS,
+    normalize_display_date,
+    normalize_receipt_no_key,
+    write_receipts_to_excel,
+)
 from models import ReceiptRecord
 
 logger = logging.getLogger(__name__)
@@ -199,24 +204,34 @@ def _update_native_google_sheet(
     else:
         sheet_title = sheets[0]["properties"]["title"]
 
-    # Read existing values to determine append start row & Sr.No
+    # Read existing values to determine append start row, Sr.No, and existing Receipt Nos
     existing = sheets_service.spreadsheets().values().get(
         spreadsheetId=file_id, range=f"'{sheet_title}'!A1:G5000"
     ).execute().get("values", [])
 
     start_row = 4
     next_sr = 1
+    existing_by_receipt: dict[str, Tuple[int, int]] = {}  # rkey -> (sheet_row_1based, sr_no)
+
     if mode == "append" and len(existing) >= 4:
         last_data_row = 3
         for idx in range(3, len(existing)):
             row = existing[idx]
             if any(str(c).strip() for c in row):
-                last_data_row = idx + 1
+                sheet_row = idx + 1
+                last_data_row = sheet_row
+                row_sr = sheet_row - 3
                 try:
-                    next_sr = max(next_sr, int(float(row[0])) + 1)
+                    if len(row) > 0 and str(row[0]).strip():
+                        row_sr = int(float(row[0]))
+                        next_sr = max(next_sr, row_sr + 1)
                 except (ValueError, IndexError):
                     pass
+                rkey = normalize_receipt_no_key(row[2]) if len(row) > 2 else ""
+                if rkey and rkey not in existing_by_receipt:
+                    existing_by_receipt[rkey] = (sheet_row, row_sr)
         start_row = last_data_row + 1
+        next_sr = max(next_sr, start_row - 3)
     elif mode == "replace" and len(existing) >= 4:
         sheets_service.spreadsheets().values().clear(
             spreadsheetId=file_id, range=f"'{sheet_title}'!A4:G5000"
@@ -236,28 +251,65 @@ def _update_native_google_sheet(
         },
     ]
 
-    data_rows = []
-    for idx, rec in enumerate(records):
-        sr_no = next_sr + idx if mode == "append" else idx + 1
+    row_updates_by_num: dict[int, list] = {}
+    new_rows: list = []
+    updated_count = 0
+    inserted_count = 0
+
+    for rec in records:
         rec_date = normalize_display_date(rec.date) if rec.date else display_date
-        receipt_no = f"'{rec.receipt_no.strip()}" if rec.receipt_no else ""
+        raw_receipt_no = (rec.receipt_no or "").strip()
+        rkey = normalize_receipt_no_key(raw_receipt_no)
+        receipt_no = f"'{raw_receipt_no}" if raw_receipt_no else ""
         amt = round(float(rec.amount), 2) if rec.amount is not None else ""
         tax = "Y" if str(rec.tax_relief).strip().upper() == "Y" else "N"
-        data_rows.append([
-            sr_no,
-            rec_date,
-            receipt_no,
-            rec.mode_of_payment.strip(),
-            amt,
-            tax,
-            rec.name.strip(),
-        ])
 
-    if data_rows:
-        end_row = start_row + len(data_rows) - 1
+        if rkey and rkey in existing_by_receipt:
+            target_row, existing_sr = existing_by_receipt[rkey]
+            row_vals = [
+                existing_sr,
+                rec_date,
+                receipt_no,
+                rec.mode_of_payment.strip(),
+                amt,
+                tax,
+                rec.name.strip(),
+            ]
+            if target_row >= start_row:
+                # Already queued in new_rows in this same batch; update in place
+                new_rows[target_row - start_row] = row_vals
+            else:
+                row_updates_by_num[target_row] = row_vals
+                updated_count += 1
+        else:
+            target_row = start_row + len(new_rows)
+            sr_no = next_sr
+            next_sr += 1
+            row_vals = [
+                sr_no,
+                rec_date,
+                receipt_no,
+                rec.mode_of_payment.strip(),
+                amt,
+                tax,
+                rec.name.strip(),
+            ]
+            new_rows.append(row_vals)
+            if rkey:
+                existing_by_receipt[rkey] = (target_row, sr_no)
+            inserted_count += 1
+
+    for target_row, row_vals in sorted(row_updates_by_num.items()):
+        header_updates.append({
+            "range": f"'{sheet_title}'!A{target_row}:G{target_row}",
+            "values": [row_vals],
+        })
+
+    if new_rows:
+        end_row = start_row + len(new_rows) - 1
         header_updates.append({
             "range": f"'{sheet_title}'!A{start_row}:G{end_row}",
-            "values": data_rows,
+            "values": new_rows,
         })
 
     sheets_service.spreadsheets().values().batchUpdate(
@@ -270,7 +322,14 @@ def _update_native_google_sheet(
         if created_new_sheet
         else f" (worksheet '{sheet_title}')"
     )
-    return len(data_rows), f"Updated {len(data_rows)} receipt row(s) directly in Google Drive{sheet_note}."
+    if updated_count and inserted_count:
+        detail = f" ({updated_count} updated, {inserted_count} added)"
+    elif updated_count:
+        detail = f" ({updated_count} updated)"
+    else:
+        detail = f" ({inserted_count} added)"
+    total_written = updated_count + inserted_count
+    return total_written, f"Saved {total_written} receipt row(s){detail} directly in Google Drive{sheet_note}."
 
 
 def write_receipts_to_google_drive(
@@ -347,12 +406,15 @@ def write_receipts_to_google_drive(
         elif "(worksheet" in local_msg:
             sheet_info = " " + local_msg[local_msg.index("(worksheet"):]
 
-        logger.info("Updated Google Drive workbook '%s' (%d rows)%s.", file_name, rows_written, sheet_info)
+        detail_match = re.search(r"\((\d+ updated(?:, \d+ added)?|\d+ added)\)", local_msg)
+        detail_info = f" ({detail_match.group(1)})" if detail_match else ""
+
+        logger.info("Updated Google Drive workbook '%s' (%d rows)%s%s.", file_name, rows_written, detail_info, sheet_info)
         return (
             "Google Drive",
             rows_written,
             False,
-            f"Successfully updated {rows_written} receipt row(s) directly in Google Drive ({file_name}){sheet_info}.",
+            f"Successfully saved {rows_written} receipt row(s){detail_info} directly in Google Drive ({file_name}){sheet_info}.",
         )
     finally:
         try:

@@ -40,6 +40,23 @@ def _sanitize_sheet_name(book_number: str) -> str:
     return cleaned[:31].strip()
 
 
+def normalize_receipt_no_key(value) -> str:
+    """Normalize a receipt number for duplicate/upsert matching within a book."""
+    if value is None:
+        return ""
+    if isinstance(value, float) and value.is_integer():
+        s = str(int(value))
+    else:
+        s = str(value).strip().lstrip("'").strip()
+        if re.fullmatch(r"\d+\.0+", s):
+            s = s.split(".", 1)[0]
+    if not s:
+        return ""
+    if s.isdigit():
+        return s.lstrip("0") or "0"
+    return s.lower()
+
+
 def _init_worksheet_template(ws, donation_book_date: str, book_number: str) -> None:
     ws.merge_cells("A1:G1")
     ws["A1"] = f"DONATION BOOK RECORD :  {donation_book_date}"
@@ -191,34 +208,70 @@ def write_receipts_to_excel(
         if not ws.cell(row=3, column=col_idx).value:
             ws.cell(row=3, column=col_idx, value=header)
 
+    existing_by_receipt: dict[str, int] = {}
+    last_used_row = 3
     if mode == "replace":
         _clear_data_rows(ws)
-        start_row = 4
-        start_sr = 1
+        next_row = 4
+        next_sr = 1
     else:
-        start_row = _find_first_empty_data_row(ws)
-        start_sr = start_row - 3
+        max_sr = 0
+        for r in range(4, ws.max_row + 1):
+            vals = [ws.cell(row=r, column=c).value for c in range(1, 8)]
+            if any(v is not None and str(v).strip() != "" for v in vals):
+                last_used_row = r
+                rkey = normalize_receipt_no_key(vals[2])
+                if rkey and rkey not in existing_by_receipt:
+                    existing_by_receipt[rkey] = r
+                try:
+                    if vals[0] is not None and str(vals[0]).strip() != "":
+                        max_sr = max(max_sr, int(float(vals[0])))
+                except (ValueError, TypeError):
+                    pass
+        next_row = last_used_row + 1
+        next_sr = max(max_sr + 1, next_row - 3)
 
     thin_side = Side(style="thin", color="D9D9D9")
     cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
 
-    current_row = start_row
-    for idx, rec in enumerate(records):
-        sr_no = start_sr + idx
+    updated_count = 0
+    inserted_count = 0
+
+    for rec in records:
         rec_date = normalize_display_date(rec.date) if rec.date else display_date
         receipt_no = str(rec.receipt_no or "").strip()
+        rkey = normalize_receipt_no_key(receipt_no)
         mode_of_payment = str(rec.mode_of_payment or "").strip()
         amount_val = float(rec.amount) if rec.amount is not None else None
         tax_relief = "Y" if str(rec.tax_relief).strip().upper() == "Y" else "N"
         name = str(rec.name or "").strip()
 
-        c1 = ws.cell(row=current_row, column=1, value=sr_no)
-        c2 = ws.cell(row=current_row, column=2, value=rec_date)
-        c3 = ws.cell(row=current_row, column=3, value=receipt_no)
-        c4 = ws.cell(row=current_row, column=4, value=mode_of_payment)
-        c5 = ws.cell(row=current_row, column=5, value=amount_val)
-        c6 = ws.cell(row=current_row, column=6, value=tax_relief)
-        c7 = ws.cell(row=current_row, column=7, value=name)
+        if rkey and rkey in existing_by_receipt:
+            target_row = existing_by_receipt[rkey]
+            existing_sr = ws.cell(row=target_row, column=1).value
+            try:
+                sr_no = int(float(existing_sr)) if existing_sr is not None and str(existing_sr).strip() != "" else (target_row - 3)
+            except (ValueError, TypeError):
+                sr_no = target_row - 3
+            updated_count += 1
+        else:
+            target_row = next_row
+            sr_no = next_sr
+            if rkey:
+                existing_by_receipt[rkey] = target_row
+            next_row += 1
+            next_sr += 1
+            inserted_count += 1
+
+        last_used_row = max(last_used_row, target_row)
+
+        c1 = ws.cell(row=target_row, column=1, value=sr_no)
+        c2 = ws.cell(row=target_row, column=2, value=rec_date)
+        c3 = ws.cell(row=target_row, column=3, value=receipt_no)
+        c4 = ws.cell(row=target_row, column=4, value=mode_of_payment)
+        c5 = ws.cell(row=target_row, column=5, value=amount_val)
+        c6 = ws.cell(row=target_row, column=6, value=tax_relief)
+        c7 = ws.cell(row=target_row, column=7, value=name)
 
         c1.alignment = Alignment(horizontal="center", vertical="center")
         c2.alignment = Alignment(horizontal="center", vertical="center")
@@ -235,9 +288,7 @@ def write_receipts_to_excel(
         for c in (c1, c2, c3, c4, c5, c6, c7):
             c.border = cell_border
 
-        current_row += 1
-
-    last_row = max(4, current_row - 1)
+    last_row = max(4, last_used_row)
     _update_or_create_table(wb, ws, last_row)
 
     sheet_note = (
@@ -245,6 +296,12 @@ def write_receipts_to_excel(
         if created_new_sheet
         else (f" (worksheet '{ws.title}')" if desired_sheet else "")
     )
+    if updated_count and inserted_count:
+        detail = f"{updated_count} updated, {inserted_count} added"
+    elif updated_count:
+        detail = f"{updated_count} updated"
+    else:
+        detail = f"{inserted_count} added"
 
     try:
         wb.save(target_path)
@@ -252,7 +309,7 @@ def write_receipts_to_excel(
             str(target_path),
             len(records),
             False,
-            f"Successfully wrote {len(records)} receipt(s) to {target_path}{sheet_note}",
+            f"Successfully saved {len(records)} receipt(s) ({detail}) to {target_path}{sheet_note}",
         )
     except PermissionError:
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
